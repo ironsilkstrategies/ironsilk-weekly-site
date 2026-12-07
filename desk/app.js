@@ -1,8 +1,11 @@
 import { say, tidy } from './voice.js?v=4';
 import { library, get as chal, checkpoints, paceAt, orderFor, simulate, ROUTES, RULES, SPORTS, TIERS as CTIERS, rankOf } from './chal-lib.js?v=1';
 import { insignia } from './insignia.js?v=1';
-import { pickCard, cardApi } from './card.js?v=2';
+import { CARD, withCard, cardLoad as memberCard, chatForm, ownerNote } from './member.js?v=4';
+import { pickCard, cardApi } from './card.js?v=3';
 import { cotdHtml, cotdAct, cotdOf } from './cotd.js?v=2';
+import { ddRecord, recTxt, ddRecHtml, tixByTxt, tkSig as tkSig0, tixTally, tkDup, tixMine, tkDelHtml, tkDec } from './rec.js?v=2';
+import { doorApi, doorAct, doorTracked, introHtml, footHow, howClose, pillShow, pillHide } from './door.js?v=1';
 /* TheDesk — the public app.
    It shows what the desk publishes and nothing else: the day's Best 3 (each one sealed until 30 minutes before its
    game), every graded result, and the day's slate from public sports data. There are no models, keys or settings in
@@ -117,7 +120,7 @@ function readPick(x) {
 const S = { feed: null, feedErr: false, slate: null, slateErr: false, live: {}, liveD: {}, tab: 'today', seen: {}, first: true,
   slateDay: 0, slateSp: 'all', rankSp: '', rankAll: false, openGame: '', guide: null, canPrompt: null,
   bf: Object.assign({ win: 'up', tier: 'all', bt: 'all', ch: 'all', view: 'time', cf: 0, say: 'all', lane: '', fc: 'all' }, store.get('bf') || {}) };
-const TABS = ['today', 'slate', 'props', 'me', 'tix', 'gc', 'live', 'longshots', 'challenges', 'leagues', 'cast', 'bank', 'chat', 'receipts', 'join', 'admin', 'u'];
+const TABS = ['today', 'slate', 'props', 'me', 'tix', 'sweat', 'gc', 'live', 'longshots', 'challenges', 'leagues', 'cast', 'bank', 'chat', 'lounge', 'receipts', 'join', 'admin', 'u'];
 
 /* ── data ── */
 async function getJSON(url, wait = 9000) {
@@ -138,9 +141,11 @@ async function loadFeed(force, one) {
   if (!got.length) { S.feedErr = !S.feed; if (S.tab === 'today' || S.tab === 'receipts') whenFree(render); return; }
   const F = got.sort((a, b) => b.generated - a.generated)[0];
   if (S.feed && S.feed.generated >= F.generated) { if (force) whenFree(render); if (!S.liveAt) liveTick(); return; }
-  S.feed = noHeavy(F); S.feedErr = false; (window.requestIdleCallback || (f => setTimeout(f, 800)))(() => store.set('feed', S.feed));
-  whenFree(render); liveTick();
+  S.pub = F; S.feed = noHeavy(withCard(F)); S.feedErr = false; (window.requestIdleCallback || (f => setTimeout(f, 800)))(() => store.set('feed', noHeavy(F)));
+  whenFree(render); liveTick(); if (CARD.on && Date.now() - CARD.at > 60e3) cardLoad();
 }
+const cardRefeed = () => { if (!S.pub) return; S.feed = noHeavy(withCard(S.pub)); whenFree(render); };
+const cardLoad = () => memberCard({ pass: acctPass(), me: AC.me, api: acctApi, refeed: cardRefeed });   /* v3.5.50 · the members' card (member.js) */
 async function loadSlate() {
   const got = (await Promise.all(CFG.slates.map(u => getJSON(u)))).filter(j => j && j.v === 1 && Array.isArray(j.days));
   if (!got.length) { S.slateErr = !S.slate; if (S.tab === 'slate') whenFree(render); return; }
@@ -201,13 +206,34 @@ const castPicks = () => ((S.feed && S.feed.characters) || []).flatMap(c => (c.pi
    the keyboard and runs the moment the box lets go. (Taps and tab changes still repaint at once.) */
 const typing = () => { const a = document.activeElement; if (!a || a === document.body || a === document.documentElement) return false; const t = a.tagName;
   return t === 'TEXTAREA' || t === 'SELECT' || !!a.isContentEditable || (t === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|file|color|image)$/i.test(a.type || '')); };
-const HELD = new Set();
-const whenFree = fn => { if (typing()) { HELD.add(fn); return false; } HELD.delete(fn); fn(); return true; };
-document.addEventListener('focusout', () => setTimeout(() => { if (!HELD.size || typing()) return; const F = [...HELD]; HELD.clear(); F.forEach(f => { try { f(); } catch (e) { /* a repaint that failed waits for the next one */ } }); }, 160), true);
+/* v109–v120 · Dec 5–6, Chris (iPhone): the Today reads jumped. A redraw of its own (scores, feed, live box) waits out a finger, keeps
+   folds open (card.js) and holds the read at the top of the screen still in the same frame (no smooth glide back). */
+const mono = () => (self.performance && performance.now ? performance.now() : Date.now());
+let TOUCH_AT = -1e9; const TOUCH_HOLD = 1500;
+['touchstart', 'touchmove', 'pointerdown', 'wheel', 'scroll'].forEach(ev => addEventListener(ev, () => { TOUCH_AT = mono(); }, { passive: true, capture: true }));
+const touching = () => mono() - TOUCH_AT < TOUCH_HOLD;
+const PLACE = '[data-key], .pc-more[data-k], h1, h2, .memo, .li, .onrec';
+function keepPlace(fn) {
+  const tab = S.tab, v = document.getElementById('v-' + tab), y = window.scrollY || document.documentElement.scrollTop || 0;
+  if (!v || v.hidden || y < 1) return fn();
+  const L = v.querySelectorAll(PLACE), eye = innerHeight / 3; let at = -1, top = 0, key = '', ka = 'key';
+  for (let i = 0; i < L.length; i++) { const e = L[i], r = e.getBoundingClientRect(); if (!r.height || r.bottom <= 0) continue;
+    if (at >= 0 && !(L[at].contains(e) && r.top <= eye)) break; at = i; top = r.top; ka = e.dataset.key ? 'key' : 'k'; key = e.dataset[ka] || ''; }
+  const out = fn(); if (at < 0 || S.tab !== tab) return out;
+  let el = key ? [...v.querySelectorAll(`[data-${ka}]`)].find(e => e.dataset[ka] === key) : null;
+  if (!el) { const L2 = v.querySelectorAll(PLACE); el = L2.length === L.length ? L2[at] : null; }
+  if (el) { const d = el.getBoundingClientRect().top - top, h = document.documentElement.style; if (Math.abs(d) >= 1) { h.scrollBehavior = 'auto'; scrollBy(0, d); h.scrollBehavior = ''; } }
+  return out;
+}
+const HELD = new Set(); let HELD_T = 0;
+const heldLater = () => { clearTimeout(HELD_T); HELD_T = setTimeout(heldRun, TOUCH_HOLD); };
+function heldRun() { if (!HELD.size || typing()) return; if (touching()) { heldLater(); return; } const F = [...HELD]; HELD.clear(); F.forEach(f => { try { keepPlace(f); } catch (e) { /* a repaint that failed waits for the next one */ } }); }
+const whenFree = fn => { if (typing() || touching()) { HELD.add(fn); if (!typing()) heldLater(); return false; } HELD.delete(fn); keepPlace(fn); return true; };
+document.addEventListener('focusout', () => setTimeout(heldRun, 160), true);
 /* …and an iPhone zooms the whole page in when a box under 16px gets the keyboard (the stake box zoomed the Slate in). On iOS only, the
    page keeps its own scale while typing; pinching to zoom still works there, iOS ignores the cap for fingers. */
 try { if (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) { const m = document.querySelector('meta[name="viewport"]'); if (m && !/maximum-scale/.test(m.content)) m.content += ',maximum-scale=1'; } } catch (e) { /* no viewport tag: nothing to hold */ }
-const repaintLive = () => { if (WIRE) WIRE.tick(); if (S.tab === 'live' && WIRE) viewLive(); else if (S.tab === 'today' || S.tab === 'longshots' || S.tab === 'props' || S.tab === 'slate' || S.tab === 'cast') render(); else if (S.tab === 'challenges') runsRepaint(); else if (S.tab === 'tix') tixRepaint(); else if (S.tab === 'receipts') rcLive(); };
+const repaintLive = () => { if (WIRE) WIRE.tick(); if (S.tab === 'live' && WIRE) viewLive(); else if (S.tab === 'today' || S.tab === 'longshots' || S.tab === 'props' || S.tab === 'slate' || S.tab === 'cast') render(); else if (S.tab === 'challenges') runsRepaint(); else if (S.tab === 'tix') tixRepaint(); else if (S.tab === 'sweat') viewSweat(); else if (S.tab === 'receipts') rcLive(); };
 let rpT = 0; const liveRepaint = () => { clearTimeout(rpT); rpT = setTimeout(() => { whenFree(repaintLive); runDot(); }, 120); };
 /* v62 · the run cards follow the scores on their own (the rest of the Challenges page — its search box, its filters — stays put) */
 function runsRepaint() { const g = $('#v-challenges .rgrid'); if (!g) return; const f = document.activeElement, sel = f && f.closest && f.closest('.runcard') ? f.dataset.change && f.dataset.rid : null; if (sel) return; g.innerHTML = liveRuns().map(runCard).join(''); }
@@ -229,7 +255,7 @@ async function liveTick() {
   const fresh = x => { const r = liveOf(x); return !(r && r.state === 'post'); };
   const extra = [...((T && T.picks) || []).filter(x => x && !x.hidden && x.game && (x.hit != null || x.push)).map(x => ({ sp: x.sp, game: x.game, start: x.start, day: x.start ? deskDay(Date.parse(x.start)) : td })),
     ...((F.founder || {}).tix || []).flatMap(t => (t.legs || []).filter(l => l.sp && l.game && (l.st === 'hit' || l.st === 'miss' || l.st === 'push')).map(l => ({ sp: l.sp, game: l.game, start: l.start, day: l.day || t.date }))),
-    ...((AC.me && AC.me.tickets) || []).flatMap(t => (t.legs || []).filter(l => l.src === 'pick' && !l.res && l.sp && l.game).map(l => ({ sp: l.sp, game: l.game, start: l.start || '', day: tkLegDay(l, t) }))).filter(x => x.day && x.day <= deskDay()),
+    ...((AC.me && AC.me.tickets) || []).flatMap(t => (t.legs || []).filter(l => !l.res && l.sp && l.game && l.src !== 'prop').map(l => ({ sp: l.sp, game: l.game, start: l.start || '', day: tkLegDay(l, t) }))).filter(x => x.day && x.day <= deskDay()),
     ...((AC.me && AC.me.bets) || []).filter(b => b.status === 'open' || (b.done || b.ts) > Date.now() - 36 * 36e5).flatMap(b => (b.legs || []).filter(l => l.sp && l.game && l.t && l.t < Date.now() + 15 * 60e3).map(l => ({ sp: l.sp, game: l.game, start: new Date(l.t).toISOString(), day: deskDay(l.t) })))].filter(fresh);
   const by = new Map(); [...items, ...extra].forEach(x => { const d = String(x.day || td).slice(0, 10).replace(/-/g, ''); const k = d; const set = by.get(k) || new Set(); set.add(x.sp); by.set(k, set); });
   if (!by.size) return;
@@ -280,6 +306,8 @@ function tally(picks) {
 const CARD_API = { S, feed: () => S.feed, LEAGUE, esc, fin, ms, clock, left, whenLabel, liveGrade, liveOf, readPick, stateOf, teamName, matchup, qBit, odds, unitsWon, signed,
   td: (t, x) => tidy(t, x, a => nickOf(x.sp, x.game, a)), big: (sp, g, p) => bigOf(sp, g, p), voice: (c, i, x) => voiceOf(vOfName(c.who), { sp: x.sp, ...c, game: c.game || x.game || '' }, i) };
 cardApi(CARD_API);
+/* v107 · the card-first front door (welcome strip, How it works, the install pill) lives in door.js */
+doorApi({ S, store, standalone: () => isStandalone(), openGuide, go, today: () => viewToday() });
 /* v98 · Studio Mode (teleprompter + 9:16 overlay for reels) loads only when it's opened: ?studio=1 or the owner's button on Today */
 /* v100 · Nov 30, Chris: "I want the studio feature solely used by me the dev/founder/admin not the subscribers". Studio opens only for the
    owner's account: ?studio=1 waits for the account to answer and does nothing for anyone else. */
@@ -289,21 +317,6 @@ const slipHtml = pickCard;
 function remember(pairs) { for (const [k, x] of pairs) S.seen[k] = stateOf(liveGrade(x)); }
 
 /* ── Today ── */
-/* ── the welcome (v3.1.4, Chris, Nov 15: "it just jumps right in to the 3 picks and doesn't explain the site or what we do … make sure
-   it's public friendly and tries to think for them"). Full on a first visit; a slim "New here?" bar after "Got it". */
-function introHtml() { const seen = store.get('intro') === 1, F = S.feed || {}, nC = (F.characters || []).length || 13;
-  if (seen) return `<button type="button" class="introbar" data-act="introopen"><span>👋</span> New here? <b>What TheDesk does, in 30 seconds</b><em>›</em></button>`;
-  return `<section class="intro" aria-label="Welcome to TheDesk"><div class="in-glow"></div>
-    <small class="in-k">Welcome to TheDesk</small><h1>${nC} sharp minds read every game,<br><span>so you don’t have to.</span></h1>
-    <p class="in-l">TheDesk is a betting desk you can carry in your pocket. ${nC} characters study tonight’s NFL, college football, NBA, college hoops, NHL and MLB games, each its own way: one simulates, one follows the money, one watches the players, one remembers history. When they agree, you see it here. Every pick shows its chance of winning, why it was made, and how it’s doing live. Every result stays on the record, wins and losses.</p>
-    <div class="in-steps">
-      <div><i>1</i><b>Start with the Best 3</b><span>Right below: the desk’s three strongest calls today, with the odds and how likely each one is to win.</span></div>
-      <div><i>2</i><b>Follow it live</b><span>Once games start, scores and each pick’s live chance update on their own. A ✓ or ✗ lands the second it’s decided.</span></div>
-      <div><i>3</i><b>Go deeper when you want</b><span><b>Slate</b> for every game, <b>Props</b> for players, <b>LongShots</b> for the founder’s big tickets, <b>Cast</b> to meet the characters.</span></div>
-      <div><i>4</i><b>Play for free</b><span>Sign up for D$1,000 in play money. Bet the slate, take on challenges, and join the desk’s leagues for D$ prizes.</span></div></div>
-    <div class="in-trust"><span>📊 Every pick graded in public</span><span>🔴 Live tracking, no app needed</span><span>🆓 Free during the open beta</span></div>
-    <div class="row"><button type="button" class="btn foil" data-act="introok">Got it, show me today’s picks</button><button type="button" class="btn line" data-go="cast">Meet the characters</button></div>
-    <p class="in-fine">For entertainment and information, 21+. TheDesk doesn’t take bets; Desk Dollars are play money and never cash. Bet responsibly · call or text 1-800-MY-RESET.</p></section>`; }
 function viewToday() {
   const el = $('#v-today'), F = S.feed;
   if (!F) {
@@ -355,11 +368,11 @@ function viewToday() {
   const price = '$50/mo';
   const vip = F.beta ? `<div class="vipstrip beta"><div><h3>Open beta: the whole card is free</h3>
       <p>Every pick, every character’s breakdown, the Top 10, the Banker and every parlay, free while the desk is in beta.</p></div>
-      <div class="row"><button type="button" class="btn foil" data-go="cast">Meet the characters</button><button type="button" class="btn line" data-go="join">See the plans</button></div></div>` : sub && F.beta === false ? `<div class="vipstrip"><div><h3>${anyHidden ? 'VIP already has all ' + (picks.length === 3 ? 'three' : 'of them') : 'Get the card the minute it locks'}</h3>
+      <div class="row"><button type="button" class="btn foil" data-go="cast">Meet the characters</button><button type="button" class="btn line" data-go="join">See the plans</button></div></div>` : F.member && F.member.all ? '' : sub && F.beta === false ? `<div class="vipstrip"><div><h3>${anyHidden ? 'VIP already has all ' + (picks.length === 3 ? 'three' : 'of them') : 'Get the card the minute it locks'}</h3>
       <p>Members get the Best 3 at lock time, the Top 10 plays and every character’s parlay, in a private Telegram.</p></div>
       <div class="row"><a class="btn foil" href="${esc(sub)}" target="_blank" rel="noopener">Join VIP${price ? ', ' + esc(price) : ''}</a><button type="button" class="btn line" data-go="join">What you get</button></div></div>` : '';
 
-  el.innerHTML = `<div id="wtick">${WIRE ? WIRE.ticker() : ''}</div>${introHtml()}${isOwner() ? '<div class="row stdoor" style="justify-content:flex-end;margin:4px 0 -6px"><button type="button" class="btn line sm" data-act="studio" aria-label="Open Studio Mode: teleprompter and reel overlay">🎬 Studio</button></div>' : ''}<h1 class="title">${esc(title)}</h1><p class="lede">${lede}</p>${onrec}${slips}${cotdHtml(F, CAPI())}${acctPass() && boardOf() ? qpDoor() : ''}${favTodayHtml()}<div id="wbox">${WIRE ? WIRE.box() : ''}</div>${founderHtml()}${strongHtml()}${last}${propsHtml}${parlayHtml}${T ? vipHtml(F) : ''}${upsHtml}
+  el.innerHTML = `<div id="wtick">${WIRE ? WIRE.ticker() : ''}</div>${introHtml()}${isOwner() ? '<div class="row stdoor" style="justify-content:flex-end;margin:4px 0 -6px"><button type="button" class="btn line sm" data-act="studio" aria-label="Open Studio Mode: teleprompter and reel overlay">🎬 Studio</button></div>' : ''}${ownerNote(F, AC.me)}<h1 class="title">${esc(title)}</h1><p class="lede">${lede}</p>${onrec}${slips}${cotdHtml(F, CAPI())}${acctPass() && boardOf() ? qpDoor() : ''}${favTodayHtml()}<div id="wbox">${WIRE ? WIRE.box() : ''}</div>${founderHtml()}${strongHtml()}${last}${propsHtml}${parlayHtml}${T ? vipHtml(F) : ''}${upsHtml}
     <div id="seal"></div>${vip}
     ${T && picks.length ? `<div class="row" style="margin-top:22px"><button type="button" class="btn line" data-act="share">Share today’s card</button></div>` : ''}${footHtml()}`;
   if (T) { remember(picks.map((x, i) => [keys[i], x])); remember(props.map((x, i) => [`${T.d}|p${i}`, x])); seal(T); }
@@ -378,7 +391,11 @@ function founderLeg(l) {
       /* one score line: while ESPN's live score is on the leg, the grade line from the last publish (a step behind) stays off — props keep theirs (the stat + bar).
          v62 · once the game is final, every game leg shows the final, the margin and the total — hit, miss or push */
       if (done) return `<small class="fl-d">${scoreBit(l, lv)}</small>`;
-      const dt = l.detail && !(on && (!l.prop || l.ph)) && !(l.ph && l.ph.st !== 'live') ? `<small class="fl-d">${esc(l.detail)}</small>` : '';
+      /* v111 · decided mid-game: live score, not the old publish */
+      const set = l.st === 'hit' || l.st === 'miss' || l.st === 'push';
+      if (set && lv && lv.state === 'in' && !l.prop && !l.ph && lv.a >= 0) return `<small class="fl-d">${scoreBit(l, lv)}${/^\s*(over|under)\s/i.test(l.pick) ? ` · total ${+lv.a + +lv.h}` : ''}</small>`;
+      const stale = set && /\(live\)|so far/i.test(l.detail);
+      const dt = l.detail && !stale && !(on && (!l.prop || l.ph)) && !(l.ph && l.ph.st !== 'live') ? `<small class="fl-d">${esc(l.detail)}</small>` : '';
       const qb = on && (!l.prop || l.ph) ? qBit(l, true) : '', fin = l.ph && l.ph.st !== 'live' ? `<small class="fl-d">${esc(nmShort(l.pick))} ${l.ph.v} · ${(liveOf(l) || {}).state === 'post' ? 'final' : l.ph.st === 'hit' ? 'cleared it' : 'went over'}</small>` : '';
       return (on ? `<small class="lv">${scoreBit(l, lv)}${qb ? ' · ' + qb : ''}</small>` : '') + (fin || dt); })()}${bar != null ? `<span class="fl-bar"><i style="width:${bar.toFixed(0)}%"></i></span>` : ''}</span></li>`;
 }
@@ -450,10 +467,11 @@ function ddSlipBar() { if (!S.dd.length) return ''; const sgp = S.ddMode === 'sg
     ${liveRuns().length || liveLgs().length ? `<small class="ddfrom">From <select id="ddFrom" data-change="ddfrom" aria-label="Bet from"><option value="">Wallet · ${dd$(W ? W.bal : 0)}</option>${liveRuns().map(r => `<option value="run:${esc(r.rid)}"${fromKey() === 'run:' + r.rid ? ' selected' : ''}>🎯 ${esc(CHN(r.cid))} · ${dd$(r.bal)}</option>`).join('')}${liveLgs().map(g => `<option value="lg:${esc(g.lid)}"${fromKey() === 'lg:' + g.lid ? ' selected' : ''}>🏆 ${esc(g.name)} · ${dd$(g.bal)}</option>`).join('')}</select></small>` : ''}
     ${warn ? `<small class="ddwarn">${esc(warn)}</small>` : `<small>${W && !fromKey() ? `You have ${dd$(W.bal)}. ` : ''}Stake <input id="ddStake" inputmode="decimal" value="${st}" aria-label="Stake in Desk Dollars"> pays <span id="ddPays">${dd$(st * dec)}</span></small>`}</div>
     <button type="button" class="btn sm" data-act="ddplace"${warn ? ' disabled' : ''}>Place it</button><button type="button" class="btn ghost sm" data-act="ddclear">✕</button></div>`; }
-function walletHtml(W) { if (!W) return ''; const inRuns = Math.round(liveRuns().filter(r => r.buyIn).reduce((a, r) => a + (+r.bal || 0), 0) * 100) / 100, bought = Math.max(0, Math.min(W.bought || 0, W.bal)), earned = W.bal - bought, net = W.bal + inRuns - (W.bought || 0) - 1000;
+const ddRec = M => { M = M || AC.me || {}; return M.rec && Number.isFinite(M.rec.w) ? M.rec : ddRecord(M.bets); };
+function walletHtml(W) { if (!W) return ''; const R = ddRec(); const inRuns = Math.round(liveRuns().filter(r => r.buyIn).reduce((a, r) => a + (+r.bal || 0), 0) * 100) / 100, bought = Math.max(0, Math.min(W.bought || 0, W.bal)), earned = W.bal - bought, net = W.bal + inRuns - (W.bought || 0) - 1000;
   return `<div class="wallet"><div class="w-top"><span class="w-lab">Desk Dollars</span><b class="w-bal">${dd$(W.bal)}</b><span class="w-net ${net >= 0 ? 'up' : 'dn'}">${net >= 0 ? '+' : '−'}${dd$(Math.abs(net)).replace('D$', 'D$')} earned since your D$1,000</span></div>
     <div class="w-bar"><i class="e" style="flex:${Math.max(earned, 0.0001)}"></i>${bought ? `<i class="b" style="flex:${bought}"></i>` : ''}</div>
-    <div class="w-key"><span><i class="e"></i>Earned ${dd$(earned)}</span>${W.bought ? `<span><i class="b"></i>Bought ${dd$(W.bought)}</span>` : ''}${inRuns ? `<span><i class="r"></i>${dd$(inRuns)} riding in challenge runs</span>` : ''}<span>${W.w}-${W.l}${W.p ? '-' + W.p : ''} on settled bets</span></div>
+    <div class="w-key"><span><i class="e"></i>Earned ${dd$(earned)}</span>${W.bought ? `<span><i class="b"></i>Bought ${dd$(W.bought)}</span>` : ''}${inRuns ? `<span><i class="r"></i>${dd$(inRuns)} riding in challenge runs</span>` : ''}${ddRecHtml(R)}
     <p class="note">Play money for bragging rights, never cashed out. D$ won in challenges and leagues lands here as earned D$. Bought D$ shows in its own color and never counts on the leaderboard. ${AC.me && AC.me.store ? '' : '<b>The D$ store opens soon.</b>'}</p></div>`; }
 let LB = null;
 async function lbLoad() { try { const r = await fetch(CFG.chat + '/acct/board'); if (r.ok) { LB = await r.json(); if (S.tab === 'me') { const n = $('#lb'); if (n) n.outerHTML = lbHtml(); } } } catch (e) { } }
@@ -470,7 +488,7 @@ const acctPass = () => store.get('acct');
 const isOwner = () => (AC.me ? !!AC.me.owner : !!(acctPass() || {}).owner);
 async function acctApi(path, body) { const r = await fetch(CFG.chat + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   let j = {}; try { j = await r.json(); } catch { /* empty */ } if (!r.ok) { const e = new Error(j.error || 'the server didn’t answer'); e.status = r.status; throw e; } return j; }
-async function acctLoad() { const P = acctPass(); if (!P) { AC.me = null; return; } try { AC.me = await acctApi('/acct/me', { token: P.token }); AC.err = ''; AC.at = Date.now(); }
+async function acctLoad() { const P = acctPass(); if (!P) { AC.me = null; cardLoad(); return; } try { AC.me = await acctApi('/acct/me', { token: P.token }); AC.err = ''; AC.at = Date.now(); cardLoad(); }
   catch (e) { if (e.status === 401) { store.set('acct', null); AC.me = null; } else AC.err = 'Your tickets can’t be reached right now.'; } if (AC.me && !!P.owner !== !!AC.me.owner) store.set('acct', { ...P, owner: !!AC.me.owner }); acctBadge(); if (S.tab === 'today' && !!$('.stdoor') !== isOwner()) whenFree(render); if (STUDIO_WAIT) { STUDIO_WAIT = false; if (isOwner()) studioOpen(); else stripStudio(); } if (AC.me && (AC.me.tickets || []).some(t => (t.legs || []).some(l => l.src === 'pick' && !l.res))) setTimeout(() => { try { liveTick(); } catch (e) { } }, 50);   /* v80 · tracked picks from past days look up their finals now */ if (S.tab === 'me') viewMe(); else if (S.tab === 'tix') viewTix(); else if (S.tab === 'challenges') viewChallenges(); else if (S.tab === 'leagues') viewLeagues(); else if (S.tab === 'admin') viewAdmin(); }
 function acctBadge() { const b = $('#acctBtn'); if (!b) return; const P = acctPass(); b.classList.toggle('dot', !!(AC.me && AC.me.inbox && AC.me.inbox.unread)); document.body.classList.toggle('is-owner', !!(AC.me && AC.me.owner)); b.textContent = P ? P.name.slice(0, 1).toUpperCase() : ''; b.classList.toggle('in', !!P); b.setAttribute('aria-label', P ? `Your account (${P.name})` : 'Sign in'); tixBadge(); }
 const tid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -478,29 +496,30 @@ const tid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
    TODAY's board, so once its day passed nothing could grade it. Now its game's own ESPN final grades it (the day it was played: its
    start, or the day it was tracked when the start wasn't kept), and the grade is saved to the account so it stays on every device. */
 const tkLegDay = (l, t) => (l.start && fin(Date.parse(l.start)) ? deskDay(Date.parse(l.start)) : t && t.ts ? deskDay(t.ts) : '');
-function legAuto(l, t) { if (l.src !== 'pick' || l.res) return l.res; const B = boardOf(), g = B && (B.games || []).find(x => x.sp === l.sp && x.game === l.game);
+function legAuto(l, t) { const gp = l.src === 'own' && /^m:/.test(l.ref) && l.ref.slice(2); if ((l.src !== 'pick' && !gp) || l.res) return l.res; const B = boardOf(), g = B && (B.games || []).find(x => x.sp === l.sp && x.game === l.game);
   if (g) for (const a of Object.values(g.calls || {})) for (const c of a) if (c.pick === l.pick && c.hit != null) return c.hit === true ? 'hit' : c.hit === false ? 'miss' : null;
-  if (!l.sp || !l.game || !l.pick) return null; const x = { sp: l.sp, game: l.game, pick: l.pick, start: l.start || '', day: tkLegDay(l, t) }, L = liveOf(x);
+  if (!l.sp || !l.game || !l.pick) return null; const x = { sp: l.sp, game: l.game, pick: gp || l.pick, start: l.start || '', day: tkLegDay(l, t) }, L = liveOf(x);
   if (!L || L.state !== 'post') return null; const r = liveGrade0(x); return r.push ? 'push' : r.hit === true ? 'hit' : r.hit === false ? 'miss' : null; }
 let TK_SAVING = false;
 async function tkAutoSave() { if (TK_SAVING) return; const L = (AC.me && AC.me.tickets) || []; const todo = [];
-  L.forEach(t => { let ch = false; const legs = (t.legs || []).map(l => { if (l.src !== 'pick' || l.res) return l; const r = legAuto(l, t); if (!r) return l; ch = true; return { ...l, res: r, auto: 1 }; }); if (ch) todo.push({ ...t, legs }); });
+  L.forEach(t => { let ch = false; const legs = (t.legs || []).map(l => { if (l.res) return l; const r = legAuto(l, t); if (!r) return l; ch = true; return { ...l, res: r, auto: 1 }; }); if (ch) todo.push({ ...t, legs }); });
   if (!todo.length) return; TK_SAVING = true; try { for (const t of todo) await tkSave(t); } finally { TK_SAVING = false; } try { if (S.tab === 'tix') viewTix(); else if (S.tab === 'me') viewMe(); } catch (e) { } }
 function tkState(t) { const R = t.legs.map(l => l.res || legAuto(l, t)); const miss = R.includes('miss'), done = R.every(Boolean);
-  return { R, res: miss ? 'lost' : done ? 'cashed' : R.some(Boolean) ? 'live' : 'open', hit: R.filter(x => x === 'hit').length }; }
-const tkDec = t => { if (t.odds) return t.odds > 0 ? 1 + t.odds / 100 : 1 + 100 / -t.odds; const P = t.legs.map(l => l.price); return P.every(x => x != null) ? P.reduce((a, x) => a * (x > 0 ? 1 + x / 100 : 1 + 100 / -x), 1) : null; };
+  return { R, res: miss ? 'lost' : done ? (R.includes('hit') ? 'cashed' : 'push') : R.some(Boolean) ? 'live' : 'open', hit: R.filter(x => x === 'hit').length }; }
+const tkSig = t => tkSig0(t, tkLegDay);
 async function tkSave(t, msg) { const P = acctPass(); if (!P) { AC.open = true; go('me', true); toast('Sign in to track tickets'); return false; }
+  if (tkDup((AC.me && AC.me.tickets) || [], t, tkSig)) { toast('You’re already tracking that'); return false; }
   try { const j = await acctApi('/acct/save', { token: P.token, ticket: t }); const L = (AC.me && AC.me.tickets) || []; const i = L.findIndex(x => x.id === t.id);
-    if (i >= 0) L[i] = j.ticket; else L.unshift(j.ticket); if (AC.me) AC.me.tickets = L; if (msg) toast(msg); return true; } catch (e) { toast(e.message); return false; } }
+    if (i >= 0) L[i] = j.ticket; else L.unshift(j.ticket); if (AC.me) AC.me.tickets = L; if (msg) toast(msg); doorTracked(); return true; } catch (e) { toast(e.message); return false; } }
 function slipTicket() { const all = propsAll(); const L = S.slip.map(id => all.find(x => x.id === id)).filter(Boolean); if (!L.length) return null;
   return { id: tid(), ts: Date.now(), title: `${L.length}-leg prop slip`, legs: L.map(x => ({ src: 'prop', ref: x.id, sp: x.sp, game: x.opp ? (x.home ? x.opp + '@' + x.team : x.team + '@' + x.opp) : '', pick: `${x.player} (${x.team}) ${pLine(x)}`, price: null, start: x.start || '' })) }; }
-function myTicketHtml(t) { const st = tkState(t), dec = tkDec(t), chip = { cashed: '✓ Cashed', lost: '✗ Lost', live: `● Live · ${st.hit} of ${t.legs.length}`, open: 'Open' }[st.res];
+function myTicketHtml(t, x) { const st = tkState(t), dec = tkDec(t), chip = { cashed: '✓ Cashed', lost: '✗ Lost', push: '↺ Push', live: `● Live · ${st.hit} of ${t.legs.length}`, open: 'Open' }[st.res], ids = (x && x.ids) || [t.id];
   return `<article class="slip mytk nostub ${st.res}"><div class="slip-head"><span>${esc(t.title || `${t.legs.length}-leg ticket`)}</span><span class="fchip ${st.res}">${chip}</span></div><div class="slip-main">
     ${dec ? `<div class="f-odds"><b>${esc(decAm(dec))}</b>${t.stake ? `<span>$${t.stake} to win $${(t.stake * (dec - 1)).toFixed(2)}</span>` : ''}</div>` : ''}
     <ul class="fl-list">${t.legs.map((l, i) => { const r = st.R[i]; return `<li class="fl ${r || 'open'}"><span class="fl-ic">${r === 'hit' ? '✓' : r === 'miss' ? '✗' : r === 'push' ? '↺' : '○'}</span><div class="fl-b"><b>${esc(l.pick)}${l.price != null ? ' ' + esc(odds(l.price)) : ''}</b>
-      <small>${esc([LEAGUE[l.sp], l.game ? l.game.replace('@', ' at ') : '', l.src === 'pick' ? 'grades itself' : ''].filter(Boolean).join(' · '))}</small>
+      <small>${esc([LEAGUE[l.sp], l.game ? l.game.replace('@', ' at ') : '', l.src === 'pick' || /^m:/.test(l.ref) ? 'grades itself' : ''].filter(Boolean).join(' · '))}</small>
       ${l.src !== 'pick' ? `<span class="mk">${['hit', 'miss', 'push'].map(v => `<button type="button" class="${l.res === v ? 'on' : ''}" data-act="tkmark" data-id="${esc(t.id)}" data-i="${i}" data-v="${v}">${v === 'hit' ? '✓ Hit' : v === 'miss' ? '✗ Miss' : 'Push'}</button>`).join('')}</span>` : ''}</div></li>`; }).join('')}</ul>
-    <div class="row"><button type="button" class="btn ghost sm" data-act="tkdel" data-id="${esc(t.id)}">Delete</button></div></div></article>`; }
+    ${tkDelHtml(ids, esc)}</div></article>`; }
 function viewMe() {
   const el = $('#v-me'), P = acctPass();
   if (!P) { el.innerHTML = `<h1 class="title">Your account</h1><p class="lede">Sign in to track your own tickets on any device: build them from the Props slip, add the desk's picks, or type your own legs.</p>
@@ -516,7 +535,7 @@ function viewMe() {
   const TX = tixItems(), nA = TX.filter(x => x.on).length, R = tixStats(TX);
   el.innerHTML = `<h1 class="title">Your account</h1><p class="lede">Signed in as <b>${esc(P.name)}</b>. <button type="button" class="link" data-act="aclogout">Sign out</button></p>
     ${AC.me && AC.me.owner ? '<div class="row"><button type="button" class="btn foil" data-go="admin">🛠 Admin dashboard</button></div>' : ''}${myInbox()}${AC.me ? walletHtml(AC.me.wallet) : ''}<div id="vipSlot"></div>
-    <button type="button" class="paper tixgo" data-go="tix"><span class="tg-i" aria-hidden="true">🎟</span><span class="tg-t"><b>My tickets</b><small>${AC.me ? `${nA} active · ${TX.length - nA} graded · ${R.c} cashed, ${R.l} lost` : 'Loading…'}</small></span><span class="tg-a">Open →</span></button>
+    <button type="button" class="paper tixgo" data-go="tix"><span class="tg-i" aria-hidden="true">🎟</span><span class="tg-t"><b>My tickets</b><small>${AC.me ? `${nA} active · ${R.c + R.l + R.p} graded · ${R.c} cashed, ${R.l} lost${R.p ? `, ${R.p} push${R.p > 1 ? 'es' : ''}` : ''}` : 'Loading…'}</small></span><span class="tg-a">Open →</span></button>
     ${AC.me && AC.me.owner ? `<div class="paper owner ddown"><b>Owner tools</b><form data-form="ddgrant"><label>Give D$ to<input name="who" required maxlength="20" placeholder="username"></label><label>Amount<input name="amt" inputmode="numeric" required placeholder="500"></label><button class="btn sm" type="submit">Add D$</button></form><p class="note">Added D$ counts as bought: it shows in blue and never counts on the leaderboard.</p></div>` : ''}
     ${AC.me && !AC.me.owner ? pubRecHtml(P) : ''}${lbHtml()}
     <p class="chat-err" role="alert">${esc(AC.err)}</p>
@@ -530,19 +549,16 @@ function viewMe() {
    the tickets you track, your D$ bets and, on the owner's account, the founder's LongShots as his own picks. (One day the founder is a
    character of his own — "I play God of the characters" — not yet.) ── */
 S.tixTab = store.get('tixtab') === 'graded' ? 'graded' : 'active';
-function tixItems() { const M = AC.me || {}, out = [];
-  (M.tickets || []).forEach(t => { const r = tkState(t).res; out.push({ k: 'mine', t, on: r === 'open' || r === 'live', ts: +t.ts || 0, r }); });
+function tixItems() { const M = AC.me || {}, out = tixMine(M.tickets, t => tkState(t).res, tkSig);
   (M.bets || []).forEach(b => out.push({ k: 'dd', t: b, on: b.status === 'open', ts: +b.ts || 0, r: b.status === 'won' ? 'cashed' : b.status }));
   if (M.owner) founderTix().forEach(t => { const r = effTicket(t).res; out.push({ k: 'ls', t, on: r !== 'cashed' && r !== 'lost', ts: Date.parse(t.date || t.day || '') || 0, r }); });
   return out.sort((a, b) => b.ts - a.ts); }
 /* v81 · Nov 26, 7:13 PM, Chris: "these statistics is off" — the tiles counted only the tickets you typed in (4 cashed, 0 lost, 100% legs
    hit) while the Graded tab counted everything (6 cashed, 22 lost). One count for the whole page now: every ticket kind, every leg. */
-function tixStats(all) { let c = 0, l = 0, h = 0, m = 0; const legR = x => x.k === 'mine' ? tkState(x.t).R : x.k === 'dd' ? (x.t.legs || []).map(z => z.res) : effTicket(x.t).legs.map(z => z.st);
-  (all || tixItems()).forEach(x => { if (!x.on) { if (x.r === 'cashed') c++; else if (x.r === 'lost') l++; } legR(x).forEach(r => { if (r === 'hit') h++; else if (r === 'miss') m++; }); });
-  return { c, l, h, m, n: h + m, rate: c + l ? Math.round(100 * c / (c + l)) : null, legs: h + m ? Math.round(100 * h / (h + m)) : null }; }
+const tixStats = all => tixTally(all || tixItems(), x => x.k === 'mine' ? tkState(x.t).R : x.k === 'dd' ? (x.t.legs || []).map(z => z.res) : effTicket(x.t).legs.map(z => z.st), AC.me && ddRec());
 function tixBadge() { const b = $('#tixBtn .tx-n'); if (!b) return; const n = acctPass() && AC.me ? tixItems().filter(x => x.on).length : 0; b.hidden = !n; b.textContent = n > 99 ? '99+' : String(n); }
 const TIX_K = { ls: ['Your LongShot picks', 'Your tickets as the founder: posted on the LongShots tab, graded live.'], mine: ['Tickets you track', ''], dd: ['Your D$ bets', 'Desk Dollars are play money, never cashed out.'] };
-const tixCard = x => (x.k === 'ls' ? founderCard(x.t) : x.k === 'dd' ? rtkHtml(x.t, x.t.run ? liveRuns().find(r => r.rid === x.t.run) || null : null, betTag(x.t)) : myTicketHtml(x.t));
+const tixCard = x => (x.k === 'ls' ? founderCard(x.t) : x.k === 'dd' ? rtkHtml(x.t, x.t.run ? liveRuns().find(r => r.rid === x.t.run) || null : null, betTag(x.t)) : myTicketHtml(x.t, x));
 function tixListHtml() { const on = S.tixTab === 'active', L = tixItems().filter(x => x.on === on);
   if (!L.length) return on ? '<div class="paper blank"><b>Nothing active</b><p>Build a slip on the <button type="button" class="link" data-go="props">Props</button> tab, tap ＋ on any pick or bet D$ on a game on the <button type="button" class="link" data-go="slate">Slate</button>, or type your own legs below.</p></div>'
     : '<div class="paper blank"><b>Nothing graded yet</b><p>A ticket moves here the moment it settles.</p></div>';
@@ -556,9 +572,9 @@ function viewTix() {
   const el = $('#v-tix'), P = acctPass(); tixBadge();
   if (!P) { el.innerHTML = `<h1 class="title">My tickets</h1><p class="lede">Sign in and every ticket you track lands here: <b>Active</b> while it plays, <b>Graded</b> once it settles.</p><div class="row"><button type="button" class="btn" data-go="me">Sign in or create an account</button></div>${footHtml()}`; return; }
   const all = tixItems(), nA = all.filter(x => x.on).length, R = tixStats(all);
-  el.innerHTML = `<h1 class="title">My tickets</h1>${AC.me && (R.c + R.l || R.n) ? `<div class="mystats m3"><span><b>${R.c}</b>cashed</span><span><b>${R.l}</b>lost</span><span><b>${R.legs != null ? R.legs + '%' : '—'}</b>legs hit</span></div>${R.rate != null ? `<p class="tix-sum">${R.rate}% of your graded tickets cashed · ${R.h} of ${R.n} legs hit</p>` : ''}` : ''}
+  el.innerHTML = `<h1 class="title">My tickets</h1>${AC.me && (R.c + R.l || R.n) ? `<div class="mystats m3"><span><b>${R.c}</b>cashed</span><span><b>${R.l}</b>lost</span><span><b>${R.legs != null ? R.legs + '%' : '—'}</b>legs hit</span></div>${R.rate != null ? `<p class="tix-sum">${R.rate}% of your graded tickets cashed${R.p ? ` · ${R.p} push${R.p > 1 ? 'es' : ''}` : ''} · ${R.h} of ${R.n} legs hit</p>` : ''}${tixByTxt(R.by) ? `<p class="note tix-by">${tixByTxt(R.by)}</p>` : ''}` : ''}
     <div class="pview tixtabs" role="tablist" aria-label="My tickets">${[['active', 'Active', nA], ['graded', 'Graded', all.length - nA]].map(([v, l, n]) => `<button type="button" role="tab" aria-selected="${S.tixTab === v}" class="${S.tixTab === v ? 'on' : ''}" data-act="tixtab" data-v="${v}">${l} <b>${n}</b></button>`).join('')}</div>
-    <p class="chat-err" role="alert">${esc(AC.err)}</p>${S.tixTab === 'active' && AC.me && boardOf() ? qpDoor() : ''}<div id="tixList">${AC.me ? tixListHtml() : '<div class="shimmer"></div>'}</div>${S.tixTab === 'active' ? newTkHtml(AC.open) : ''}${footHtml()}`;
+    <p class="chat-err" role="alert">${esc(AC.err)}</p>${S.tixTab === 'active' && AC.me && boardOf() ? qpDoor() : ''}${S.tixTab === 'active' && nA ? `<button type="button" class="paper tixgo" data-go="sweat"><span class="tg-i">📡</span><span class="tg-t"><b>Sweat Board</b><small>Your ${nA} open live</small></span><span class="tg-a">Open →</span></button>` : ''}<div id="tixList">${AC.me ? tixListHtml() : '<div class="shimmer"></div>'}</div>${S.tixTab === 'active' ? newTkHtml(AC.open) : ''}${footHtml()}`;
   AC.open = false; }
 function tixRepaint() { const g = $('#tixList'); if (g && AC.me) g.innerHTML = tixListHtml(); tixBadge(); }
 function parseLegs(txt) { return String(txt || '').split(/\n+/).map(x => x.trim()).filter(Boolean).slice(0, 15).map(line => { const m = line.match(/\s([+-−]\d{3,5})\s*$/);
@@ -699,7 +715,7 @@ async function seal(T) {
 }
 function footHtml() {
   return `<footer class="foot"><p>For entertainment. 21 and over. Bet only what you can afford to lose. If betting stops being fun, call or text 1-800-MY-RESET.</p>
-    <p>TheDesk is published by IronSilk Strategies. <a href="privacy.html">Privacy</a></p>
+    <p>TheDesk is published by IronSilk Strategies. ${footHow()} · <a href="privacy.html">Privacy</a></p>
     <p><button type="button" class="btn line restart" data-act="restart">↻ Restart the app</button> <span class="small-note">Not seeing the latest? This loads the newest version.</span></p></footer>`;
 }
 
@@ -714,7 +730,8 @@ const tapeMark = x => (x.push ? ['p', '='] : x.hit === true ? ['w', '✓'] : x.h
 function liRow(x) {
   if (x.hidden) return `<div class="li"><span class="mk">•</span><span class="pk">Sealed pick<small>${esc(LEAGUE[x.sp] || '')}</small></span><span class="u">${x.unlockAt ? 'opens ' + esc(clock(x.unlockAt)) : ''}</span></div>`;
   const [c, m] = tapeMark(x);
-  return `<div class="li"><span class="mk ${c}">${m}</span><span class="pk">${esc(readPick(x).big)} ${esc(odds(x.price))}<small>${esc(LEAGUE[x.sp] || '')}</small></span><span class="u">${x.hit === true ? signed(unitsWon(x.price)) : x.hit === false ? '−1.00' : x.push ? '0.00' : ''}</span></div>`;
+  const mu = String(x.gl || x.game || '').replace('@', ' at ');
+  return `<div class="li"><span class="mk ${c}">${m}</span><span class="pk">${esc(readPick(x).big)} ${esc(odds(x.price))}<small>${esc([LEAGUE[x.sp] || '', mu].filter(Boolean).join(' · '))}</small></span><span class="u">${x.hit === true ? signed(unitsWon(x.price)) : x.hit === false ? '−1.00' : x.push ? '0.00' : ''}</span></div>`;
 }
 function calData(F) {
   const M = new Map(), C = F.cal && Array.isArray(F.cal.d) ? F.cal : null;
@@ -1479,7 +1496,7 @@ function viewCast() {
     const lane = C.filter(c => c.par).map(c => ({ c, T: parSum(liveCPar(c, F)) })).filter(x => x.T.w + x.T.l).sort((a, b) => b.T.u - a.T.u || b.T.w - a.T.w);
     /* v74 · Nov 25, 3:24 PM, Chris: "Now that the parlays are in the characters profile.. can we take them off this main cast page?!" — today's
        tickets live in each profile's parlay lane only (with its record and history); the Cast page is the roster again. */
-    el.innerHTML = `<h1 class="title">The characters</h1><p class="lede">Every pick on TheDesk comes from these voices. Each one sees the game its own way and keeps its own record. Pick one to see everything it’s called.</p>${sel}
+    el.innerHTML = `<h1 class="title">The characters</h1><p class="lede">Every pick on TheDesk comes from these voices. Each one sees the game its own way and keeps its own record. Pick one to see everything it’s called.</p>${sel}<div id="sigx"></div>
       ${fresh.length ? `<div class="newheir">${fresh.map(c => `<button type="button" class="nh" style="--cc:${okColor(c.color)}" data-act="castpick" data-v="${esc(c.v)}">${crestSvg(c.kid, 40)}<span><b>👶 New on the desk: ${esc(c.name)}</b><small>Child of ${esc(c.kid.a)} and ${esc(c.kid.b)} · born ${esc(shortDay(String(c.kid.born).slice(0, 10)))}</small></span><i>Meet →</i></button>`).join('')}</div>` : ''}
       <div class="castgrid">${C.map(c => { const g = liveCRec(c), pr = c.props || {}, today = (c.picks || []).length, PS = parSum(liveCPar(c, F)), KD = cotdOf(F);
         return `<button type="button" class="castcard mini${c.kid ? ' kid' : ''}" style="--cc:${okColor(c.color)}" data-act="castpick" data-v="${esc(c.v)}"><div class="cc-h">${insignia(c)}${kidTag(c)}${legTag(c)}${KD && KD.c.v === c.v ? '<span class="chd-tag">★ Character of the Day</span>' : ''}<span class="cc-rec">${todayTxt(c) || (today ? `${today} pick${today === 1 ? '' : 's'} today` : 'No pick today')}</span></div>
@@ -1490,7 +1507,7 @@ function viewCast() {
         <div class="paper race"><div class="tix-h"><b>Closest to a new generation</b></div>${race.map(({ c, p }, i) => `<div class="rcr"><span class="n">${i + 1}</span><span class="t">${esc(c.who)}<small>${esc(MKT[c.m] || c.m)}</small></span><span class="bl-bar"><i style="width:${Math.round(p * 100)}%"></i></span></div>`).join('')}</div></section>` : ''}
       ${wl.length ? `<section class="crown womb"><div class="vh"><h2 class="h2">The womb</h2></div><p class="note">Two characters whose strengths cover each other are expecting. A child is born only if it beats both of its parents on games it never saw.</p>
         <div class="paper race">${wl.map(L => `<div class="rcr"><span class="n">🥚</span><span class="t">${esc(L.a)} × ${esc(L.b)}<small>${L.arch ? 'a ' + esc(L.arch) : ''}${L.conceived ? ' · since ' + esc(shortDay(String(L.conceived).slice(0, 10))) : ''}</small></span><span class="wst">${L.due ? 'Due' : 'Expecting'}</span></div>`).join('')}</div></section>` : ''}${famNews(B && B.womb && B.womb.events)}${northSec(B && B.north)}${footHtml()}`;
-    return;
+    sigX(null); return;
   }
   const c = C.find(x => x.v === pick), g = liveCRec(c), pr = c.props || {}, lines = cells.filter(x => x.v === c.v), LP = liveCPar(c, F), PS = parSum(LP);
   const games = (c.picks || []).filter(p => p.kind !== 'prop'), props = (c.picks || []).filter(p => p.kind === 'prop');
@@ -1505,13 +1522,13 @@ function viewCast() {
       ${c.origin ? `<div class="origin"><b>Where the eye comes from</b><p>${esc(c.origin)}</p></div>` : ''}
       <div class="statrow"><div><b>${rec(g)}</b><span>Official game picks${g.w + g.l ? `, ${signed(g.u)}u` : ''}</span></div><div><b>${rec(pr)}</b><span>Props</span></div><div class="sr-par"><b>${parRec(PS)}</b><span>Parlays${PS.w + PS.l ? `, <em class="${uCls(PS.u)}">${signed(PS.u, 1)}u</em>` : ''}</span></div><div><b>${(c.picks || []).length}</b><span>Picks today</span></div></div><button type="button" class="btn line sm bk-go" data-act="bankgo" data-v="${esc(c.v)}">Back it with D$1,000</button>
       ${(c.best || []).length ? `<h2 class="h2">Best at</h2><div class="lanes">${c.best.map(x => `<span class="lane good">${esc(x.lane)} <b>${x.w}–${x.l}</b>${x.u ? ` ${x.u > 0 ? '+' : ''}${x.u}u` : ''}</span>`).join('')}${(c.still || []).map(x => `<span class="lane meh">Still learning: ${esc(x.lane)} <b>${x.w}–${x.l}</b></span>`).join('')}</div>` : ''}
-      ${lanesHtml(c)}
+      <div id="sigx"></div>${lanesHtml(c)}
       ${c.par || parToday(F, c.v).length ? parHtml(LP, parToday(F, c.v), parToday(F).length > 0) : ''}
       <h2 class="h2">Today’s official picks</h2>${todayTxt(c) ? `<p class="tk-sum castday">${todayTxt(c)}${S.liveAt && todayLive(c).on ? ` · <span class="tk-upd">Scores updated ${esc(new Date(S.liveAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }))}</span>` : ''}</p>` : ''}${games.length || props.length ? `<div class="paper tix">${games.map(pickRow).join('')}${props.length ? `<div class="tix-h sub"><b>Props</b></div>${props.map((p, i) => pickRow(p, i + games.length)).join('')}` : ''}</div>` : '<p class="note">Nothing official today. It only speaks when it’s sure.</p>'}
       ${(c.recent || []).length ? `<h2 class="h2">Recent results</h2><div class="paper tix">${c.recent.map(r => `<div class="leg"><div class="li">${mark(r.r)}<span class="pk">${esc(r.kind === 'prop' ? r.pick : readPick(r).big)}${r.price != null ? ' ' + esc(odds(r.price)) : ''}<small>${esc([LEAGUE[r.sp], r.gl, shortDay(r.d)].filter(Boolean).join(' · '))}</small></span><span class="u"></span></div></div>`).join('')}</div>` : ''}
       ${(c.teams || []).length ? teamsHtml(c.teams, wl) : ''}
       ${(c.players || []).length ? `<h2 class="h2">Players it rides and fades</h2><div class="paper tbl"><table><thead><tr><th scope="col">Player</th><th scope="col">Overs</th><th scope="col">Unders</th></tr></thead><tbody>${c.players.map(t => `<tr><th scope="row">${esc(t.player)}<small>${esc([LEAGUE[t.sp], t.team].filter(Boolean).join(' · '))}</small></th><td>${wl(t.over)}</td><td>${wl(t.under)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${lines.length ? `<h2 class="h2">Bloodlines</h2>${lines.map(x => blRow(x, need)).join('')}` : ''}</article>${footHtml()}`;
+      ${lines.length ? `<h2 class="h2">Bloodlines</h2>${lines.map(x => blRow(x, need)).join('')}` : ''}</article>${footHtml()}`; sigX(c);
 }
 
 /* v68 · Nov 24, 9:42 PM, Chris: "I'd like the characters to be aware of not only who they win with or against etc.. but who they hit over
@@ -1537,7 +1554,7 @@ async function chatApi(path, body) {
 }
 /* v82 audit · a message from another day showed only its time ("12:44 AM" above "7:31 PM", ten days apart): older ones carry the date */
 function msgHtml(m, owner) {
-  return `<div class="msg${m.owner ? ' own' : ''}" data-id="${esc(m.id)}"><div class="msg-h"><b>${esc(m.name)}</b>${m.owner ? '<span class="msg-tag">The desk</span>' : ''}<time>${esc(!fin(ms(m.ts)) || sameDay(ms(m.ts), Date.now()) ? clock(m.ts) : new Date(ms(m.ts)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ', ' + clock(m.ts))}</time>
+  return `<div class="msg${m.owner ? ' own' : ''}${m.yr ? ' yr' : ''}" data-id="${esc(m.id)}"><div class="msg-h"><b>${esc(m.name)}</b>${m.owner ? '<span class="msg-tag">The desk</span>' : ''}<time>${esc(!fin(ms(m.ts)) || sameDay(ms(m.ts), Date.now()) ? clock(m.ts) : new Date(ms(m.ts)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ', ' + clock(m.ts))}</time>
     ${owner && !m.owner ? `<span class="msg-mod"><button type="button" data-act="chat-del" data-id="${esc(m.id)}">Delete</button><button type="button" data-act="chat-mute" data-name="${esc(m.name)}">Mute 1h</button><button type="button" data-act="chat-ban" data-name="${esc(m.name)}">Ban</button></span>` : owner ? `<span class="msg-mod"><button type="button" data-act="chat-del" data-id="${esc(m.id)}">Delete</button></span>` : ''}</div><p>${esc(m.text)}</p></div>`;
 }
 function paintChat(stick) {
@@ -1564,11 +1581,10 @@ function viewChat() {
     el.dataset.who = key;
     const form = P ? `<form class="compose" data-form="chat-send"><label class="sr" for="chatText">Message</label><textarea id="chatText" maxlength="500" rows="2" placeholder="Talk sports, ${esc(P.name)}…"></textarea><button type="submit" class="btn foil">Send</button></form>
         <p class="chat-me">Posting as <b>${esc(P.name)}</b>${P.owner ? ' (owner)' : ''}. <button type="button" class="link" data-act="chat-leave">Sign out</button></p>`
-      : `<form class="joinchat" data-form="chat-join"><p><b>Want to post?</b> During the beta, posting takes an invite code from the desk.</p>
-        <div class="jc-row"><label><span>Your name</span><input name="name" maxlength="20" autocomplete="nickname" placeholder="Hoops Fan"></label><label><span>Invite code</span><input name="code" autocomplete="off" autocapitalize="characters" placeholder="DESK-XXXXX"></label></div>
-        <button type="submit" class="btn foil">Join the chat</button><p class="chat-err" id="joinErr" role="alert"></p></form>`;
+      : chatForm(AC.me, acctPass(), esc);
     const tools = P && P.owner ? `<div class="owner"><b>Owner tools</b><div class="row"><button type="button" class="btn line" data-act="chat-invite">Make an invite code (25 uses)</button></div><p class="chat-inv" id="chatInv">${CH.invite ? `New code: <code>${esc(CH.invite)}</code>` : ''}</p></div>` : '';
-    el.innerHTML = `<h1 class="title">Members’ chat</h1><p class="lede">Talk sports with the desk and everyone on it. Anyone can read. ${S.feed && S.feed.beta ? 'During the beta, posting takes an invite code.' : 'Posting is for members.'}</p>
+    el.innerHTML = `<h1 class="title">Members’ chat</h1><p class="lede">Talk sports with the desk and everyone on it. Anyone can read. Anyone signed in posts, free accounts too.</p>
+      <button type="button" class="vl-strip" data-go="lounge">The VIP Lounge</button>
       <div class="paper chatbox"><div class="msgs" id="msgs" aria-live="polite"></div></div><p class="chat-err" id="chatErr" role="alert">${esc(CH.err)}</p>${form}${tools}
       <p class="note" style="margin-top:14px">Keep it about sports. No picks for sale, no spam, no slurs. The desk removes anything that crosses the line.</p>${footHtml()}`;
   }
@@ -1598,11 +1614,12 @@ document.addEventListener('submit', async e => {
   if (f.dataset.form === 'acclose') { const P = acctPass(); if (!P) return; try { await acctApi('/acct/close', { token: P.token, pass: f.pass.value }); store.set('acct', null); AC.me = null; acctBadge(); viewMe(); toast('Your account is deleted'); } catch (err) { toast(err.message); } return; }
   if (f.dataset.form === 'newtk') { const legs = parseLegs(f.legs.value); if (!legs.length) return toast('Add at least one leg');
     const od = +String(f.odds.value).replace(/[^\d+-]/g, ''); const t = { id: tid(), ts: Date.now(), title: f.title.value.trim(), stake: +f.stake.value || null, odds: Math.abs(od) >= 100 ? od : null, legs };
+    try { if (!S.slate) await loadSlate(); (await swLoad()).matchTicket(t, S.slate); } catch (e) { }
     if (await tkSave(t, 'Tracking it')) render(); return; }
   if (f.dataset.form === 'chat-join') { const n = $('#joinErr'); n.textContent = '';
     /* v3.2 · the name's key stays on this phone (kept apart from the chat pass, so leaving the chat never loses the name) */
     const nm = f.name.value.trim(), K = store.get('chatnk', {}) || {};
-    try { const j = await chatApi('/chat/join', { name: nm, code: f.code.value.trim(), nameKey: K[nm.toLowerCase()] || '' }); if (j.nameKey) { K[String(j.name).toLowerCase()] = j.nameKey; store.set('chatnk', K); } const { nameKey: _nk, ...pass } = j; store.set('chat', pass); viewChat(); toast(`You’re in, ${j.name}`); } catch (err) { n.textContent = err.message; } }
+    try { const AP = acctPass(), j = await chatApi('/chat/join', { name: nm, code: f.code.value.trim(), nameKey: K[nm.toLowerCase()] || '', ...(AP && !f.code.value.trim() ? { acct: AP.token } : {}) }); if (j.nameKey) { K[String(j.name).toLowerCase()] = j.nameKey; store.set('chatnk', K); } const { nameKey: _nk, ...pass } = j; store.set('chat', pass); viewChat(); toast(`You’re in, ${j.name}`); } catch (err) { n.textContent = err.message; } }
   if (f.dataset.form === 'chat-send') { const t = $('#chatText'), P = chatPass(); if (!t || !t.value.trim() || !P) return;
     try { const j = await chatApi('/chat/send', { token: P.token, text: t.value }); t.value = ''; if (!CH.list.some(m => m.id === j.message.id)) { CH.list.push(j.message); paintChat(true); } }
     catch (err) { toast(err.message); if (/join the chat/.test(err.message)) { store.set('chat', null); viewChat(); } } }
@@ -1712,7 +1729,7 @@ function guideHtml() {
     <div class="row">${main}<button type="button" class="btn paper" data-act="guide-done">${G.first ? 'Go to today’s card' : 'Done'}</button></div></div></div>`;
 }
 function openGuide(first) {
-  S.guide = { tab: device().kind, first: !!first }; $('#guideRoot').innerHTML = guideHtml();
+  pillHide(); S.guide = { tab: device().kind, first: !!first }; $('#guideRoot').innerHTML = guideHtml();
   const g = $('.guide'); if (g && !first) g.focus();
 }
 function closeGuide() { const g = store.get('guide') || {}; S.guide = null; $('#guideRoot').innerHTML = ''; store.set('guide', { at: Date.now(), n: (g.n || 0) + 1 }); }
@@ -1950,12 +1967,7 @@ function runCard(r) { const c = chal(r.cid); if (!c) return ''; const live = r.s
 const QP = { rid: '', wal: false, lg: '', dr: '', src: 'agree', sp: '', who: '', off: 0, busy: false, own: [], ownRid: '', ownAll: false, k: 0, aim: 0, held: [], base: [], f: null, more: false, tune: false, filt: false };
 /* v83 · Chris, Nov 27: "I want it to have an option for up to 10 legs" (it stopped at 8) */
 const QP_KMAX = 10;
-/* ── v81 · Nov 26, 7:30 PM, Chris: "maybe even a quick pick ticket builder… with all the options in the machine plus whatever you think is
-   missing or should be removed!" — and "dumbed down so that a novice could jump right on". ⚡ Quick Pick builds a ticket for a challenge run,
-   your wallet, a league or a draft room. Three big buttons up top (Safest · The room agrees · Bigger payout) build one in a tap; "More ways"
-   holds the rest (who's hot, tail any character, your favorites, best in a sport, go against the room, pick your own); "Fine-tune" holds the
-   machine's builder knobs: how many legs, which bet types, which sport, aim for a payout, and 🔒 hold a leg while 🔀 shuffle swaps the rest.
-   Left out on purpose: the machine's chaos presets (Armageddon and the like) and anything a D$ ticket can't bet (props, run lines, F5). ── */
+/* ── v81 · ⚡ Quick Pick: a ticket for a run, the wallet, a league or a draft room in a tap (HISTORY.md) ── */
 /* where the ticket comes from: a challenge run, your wallet, a league or a draft room — each its own bankroll, rules and place to bet */
 function qpCtx() { const M = AC.me || {};
   if (QP.rid) { const r = liveRuns().find(x => x.rid === QP.rid), c = r && chal(r.cid); if (!r || !c) return null; const O = orderFor(r.route, r.bal, r.start);
@@ -2073,12 +2085,7 @@ function qpFWords(F) { const w = [], lab = (L, v) => (L.find(x => String(x[0]) =
   if (F.ch !== 'all') w.push('with ' + castOf(F.ch).name); QPF_TOG.forEach(([k, l]) => { if (F[k]) w.push(l); }); if (F.fc !== 'all') w.push(lab(FCF, F.fc)); if (F.sort !== 'best') w.push('by ' + lab(QPF_SORT, F.sort).toLowerCase());
   return w; }
 const qpFOn = F => qpFWords(F).length;
-/* the ticket: held legs stay put, the best of the rest fill it (🔀 shuffle draws new ones for every seat that isn't locked), or — aiming
-   for a payout — legs go on best-first until the ticket pays about what was asked.
-   v83 · Chris, Nov 27: "The shuffle option disappears when I'm locking picks". Shuffle only ever turned the last seat, and its button
-   counted the locked legs twice, so locking two on an 8-leg ticket hid it. Now every unlocked seat can change, the button stays while
-   there's anything to swap in, and the legs on screen lead the order (QP.base), so locking or unlocking one, or adding a leg, never moves
-   the others. */
+/* the ticket: held legs stay put, the best of the rest fill it; v83 shuffle swaps every unlocked seat (HISTORY.md) */
 function qpFree(rest, need, off) { if (!off || rest.length <= need) return rest.slice(0, need);
   if (need === 1) return [rest[off % rest.length]];
   /* a window of the best that reaches one pick deeper with each press; a seeded draw from it, never the same set twice in a row */
@@ -2390,11 +2397,7 @@ const howSeen = k => { try { return localStorage.getItem('tdp.how.' + k) === '1'
 const howTo = (k, title, steps) => { INFO['how-' + k] = { title, html: `<ol class="how-ol">${steps.map(x => `<li>${x}</li>`).join('')}</ol>` };
   return howSeen(k) ? `<button type="button" class="howre" data-act="info" data-k="how-${k}">❓ ${esc(title)}</button>`
     : `<div class="howto mini"><button type="button" class="howto-open" data-act="info" data-k="how-${k}" aria-haspopup="dialog"><i aria-hidden="true">📖</i><b>${esc(title)}</b><span>${steps.length} quick tips</span></button><button type="button" class="howx" data-act="howx" data-k="${k}" aria-label="Got it, hide this">✕</button></div>`; };
-/* ── v88 · THE CALM PASS ── Chris, Nov 27: "really try to modernize it… pop up filters pages etc… ways to compartmentalize things so the
-   screens aren't always so busy… but make sure we don't lose any of the tech and options we've built". Each room keeps one quick row on
-   the page; the rest of its filters rise in a sheet (the very same buttons and handlers as before) from a Filters button that counts
-   what's on, and every filter that's on rides under it as a pill you tap off. Explainers open from a one-line card, long reads and
-   ten-leg tickets fold, and the eight tabs became a dock of four you choose plus Rooms, which holds everything else and a Jump search. */
+/* v88 · the calm pass: one quick row per room, the rest in a Filters sheet, a dock of four plus Rooms (HISTORY.md) */
 const ROOMS = { open: false, edit: false, q: '' };
 const FS_IC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M18 7h2M4 17h3M12 17h8"/><circle cx="15.5" cy="7" r="2.4"/><circle cx="9.5" cy="17" r="2.4"/></svg>';
 const fsBtn = (k, n) => `<button type="button" class="fs-btn${n ? ' on' : ''}" data-act="fsopen" data-k="${k}" aria-haspopup="dialog" aria-expanded="${S.fs === k}">${FS_IC}<span>Filters</span>${n ? `<b class="fs-n">${n}</b>` : ''}</button>`;
@@ -2451,7 +2454,7 @@ function dockPaint() { const bar = $('.tabs'); if (!bar) return; const pinned = 
   if (pill) { if (!cur || !bar.offsetParent) { pill.style.opacity = '0'; return; } const B = bar.getBoundingClientRect(), C = cur.getBoundingClientRect();
     pill.style.opacity = '1'; pill.style.width = C.width + 'px'; pill.style.transform = `translateX(${(C.left - B.left).toFixed(1)}px)`; requestAnimationFrame(() => pill.classList.add('ready')); } }
 addEventListener('resize', () => dockPaint());
-let RM = null; const roomsLoad = () => RM || (RM = import('./rooms.js?v=3').then(m => { m.init(RMAPI); return m; }, e => { RM = null; throw e; }));
+let RM = null; const roomsLoad = () => RM || (RM = import('./rooms.js?v=5').then(m => { m.init(RMAPI); return m; }, e => { RM = null; throw e; }));
 const RMAPI = { S, ROOMS, store, esc, toast, $, acctPass: () => acctPass(), cTitle: c => cTitle(c), deskDay, teamName: (sp, ab) => teamName(sp, ab), LEAGUE, fin, clock, dockPaint: () => dockPaint(), settle: () => fsSettle() };
 function roomsOpen(f) { roomsLoad().then(m => m.open(f), () => toast('Rooms need a connection: try again in a moment')); }
 function roomsClose() { if (!ROOMS.open) return; ROOMS.open = false; ROOMS.edit = false; const n = $('#roomsLayer'); if (n) n.innerHTML = ''; dockPaint(); fsSettle(); try { const r = $('.tabs .rooms-btn'); r && r.offsetParent && r.focus({ preventScroll: true }); } catch (e) { } }
@@ -2497,12 +2500,12 @@ function adMembers(St) { const q = AD.q.toLowerCase(); let U = St.users.filter(u
 function adUserPanel() { const D = AD.user; if (!AD.sel) return ''; if (!D) return '<div class="adpanel"><div class="shimmer"></div></div>'; const u = D.user, w = u.wallet;
   return `<div class="sheet-bg" data-act="adclose"></div><section class="adpanel" role="dialog" aria-label="${esc(u.name)}"><button type="button" class="cs-x" data-act="adclose" aria-label="Close">✕</button>
     <h2>${esc(u.name)} ${u.sus ? '<em class="sus">suspended</em>' : ''}</h2><p class="note">Joined ${new Date(u.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} · last seen ${ago(u.seen)} · ${u.visits} visits · ${u.sessions} signed-in device${u.sessions === 1 ? '' : 's'}${u.src ? ' · came from ' + esc(SRC_LAB[u.src] || u.src) : ''}${u.pub || u.cap ? ' · record public' : ''}</p>
-    <div class="adgrid sm">${adTile(dd$(w.bal), 'Balance')}${adTile(`${w.w}-${w.l}${w.p ? '-' + w.p : ''}`, 'Record')}${adTile(u.xp, u.rank.name + ' · XP')}${adTile(dd$(w.prize || 0), 'Prizes')}${adTile(dd$(w.bought || 0), 'Added')}${adTile(dd$(w.staked || 0), 'Staked')}</div>
+    <div class="adgrid sm">${adTile(dd$(w.bal), 'Balance')}${adTile(recTxt(u.rec || w), 'Record')}${adTile(u.xp, u.rank.name + ' · XP')}${adTile(dd$(w.prize || 0), 'Prizes')}${adTile(dd$(w.bought || 0), 'Added')}${adTile(dd$(w.staked || 0), 'Staked')}</div>
     <h3 class="adh">Actions</h3>
     <form class="adact" data-form="admoney"><input name="amt" inputmode="decimal" placeholder="D$ amount" required><select name="kind"><option value="prize">Give as a prize (earned)</option><option value="bought">Add (counts as bought)</option><option value="take">Take away</option></select><button class="btn sm" type="submit">Apply</button></form>
     <form class="adact" data-form="adxp"><input name="amt" inputmode="numeric" placeholder="XP (use − to remove)" required><button class="btn sm" type="submit">Give XP</button></form>
     <form class="adact" data-form="adnote"><input name="note" maxlength="300" placeholder="Private note (only you see it)" value="${esc(u.note)}"><button class="btn ghost sm" type="submit">Save note</button></form>
-    <div class="row">${u.owner ? '' : u.sus ? `<button type="button" class="btn sm" data-act="adsus" data-v="0">Unsuspend</button>` : `<button type="button" class="btn ghost sm warn" data-act="adsus" data-v="1">Suspend</button>`}<button type="button" class="btn ghost sm" data-act="adsignout">Sign out everywhere</button><button type="button" class="btn ghost sm" data-act="admsg">Message</button>${u.owner ? '' : `<button type="button" class="btn ghost sm" data-act="advip" data-v="${u.vip > Date.now() ? 0 : 31}">${u.vip > Date.now() ? 'End membership (' + esc(shortDay(deskDay(u.vip))) + ')' : '★ Member for 31 days'}</button>`}${u.owner ? '' : `<button type="button" class="btn ghost sm" data-act="adcap" data-v="${u.cap ? '0' : '1'}">${u.cap ? 'Remove verified capper' : '✔ Verify capper'}</button>`}${u.owner ? '' : '<button type="button" class="btn ghost sm warn" data-act="addel">Delete account</button>'}</div>${u.whop ? `<p class="note">Whop: ${esc(u.whop.st)}${u.whop.until ? ' · paid through ' + esc(shortDay(deskDay(u.whop.until))) : ''}${u.whop.cancel ? ' · set to cancel' : ''} · key ending ${esc(u.whop.k4 || '')} <button type="button" class="link" data-act="adwhopfree">Free it from this account</button></p>` : ''}
+    <div class="row">${u.owner ? '' : u.sus ? `<button type="button" class="btn sm" data-act="adsus" data-v="0">Unsuspend</button>` : `<button type="button" class="btn ghost sm warn" data-act="adsus" data-v="1">Suspend</button>`}<button type="button" class="btn ghost sm" data-act="adsignout">Sign out everywhere</button><button type="button" class="btn ghost sm" data-act="admsg">Message</button>${u.owner ? '' : `<button type="button" class="btn ghost sm" data-act="advip" data-v="${u.vip > Date.now() ? 0 : 31}">${u.vip > Date.now() ? 'End membership (' + esc(shortDay(deskDay(u.vip))) + ')' : '★ Member for 31 days'}</button>`}${u.owner ? '' : `<button type="button" class="btn ghost sm" data-act="adcap" data-v="${u.cap ? '0' : '1'}">${u.cap ? 'Remove verified capper' : '✔ Verify capper'}</button>`}${u.owner ? '' : '<button type="button" class="btn ghost sm warn" data-act="addel">Delete account</button>'}</div>${(u.whops && u.whops.length ? u.whops : u.whop ? [u.whop] : []).map(w => `<p class="note">Whop${w.label ? ' ' + esc(w.label) : ''}: ${esc(w.st)}${w.until ? ' · paid through ' + esc(shortDay(deskDay(w.until))) : ''}${w.cancel ? ' · set to cancel' : ''} · key ending ${esc(w.k4 || '')} <button type="button" class="link" data-act="adwhopfree" data-id="${esc(w.id || '')}">Free it from this account</button></p>`).join('')}
     ${D.runs.length ? `<h3 class="adh">Challenge runs</h3><div class="adlist">${D.runs.slice(0, 8).map(r => `<p><b>${esc(CHN(r.cid))}</b><span>${r.status} · ${dd$(r.bal)} of ${dd$(r.goal)}</span></p>`).join('')}</div>` : ''}
     ${D.leagues.length ? `<h3 class="adh">Leagues</h3><div class="adlist">${D.leagues.map(g => `<p><b>${esc(g.name)}</b><span>${g.status} · ${dd$(g.bal)} · ${g.w}-${g.l}</span></p>`).join('')}</div>` : ''}
     ${D.bets.length ? `<h3 class="adh">Recent bets</h3><div class="adlist">${D.bets.slice(0, 12).map(x => `<p><b>${dd$(x.stake)} · ${x.legs.map(l => esc(l.pick)).join(' + ')}</b><span>${x.status}${x.run ? ' · challenge' : x.lg ? ' · league' : ''}</span></p>`).join('')}</div>` : ''}
@@ -2511,7 +2514,7 @@ const adMsgs = (M, mine) => `<div class="admsgs">${M.map(m => `<div class="adm $
 function adInbox() { const I = AD.inbox; if (!I) { adApi('inbox').then(j => { AD.inbox = j; viewAdmin(); }).catch(e => toast(e.message)); return '<div class="shimmer"></div>'; }
   if (AD.thread) { const T = AD.thread; return `<button type="button" class="link back" data-act="adthreadx">← All messages</button><h3 class="adh">${esc(T.name)}</h3>${adMsgs(T.msgs)}<form class="adreply" data-form="adreply"><textarea name="text" rows="3" maxlength="2000" required placeholder="Reply to ${esc(T.name)}…"></textarea><button class="btn foil sm" type="submit">Send reply</button></form>`; }
   return `<details class="paper adbc"><summary>📣 Message every member</summary><form data-form="adbcast"><textarea name="text" rows="3" maxlength="2000" required placeholder="Leagues open Friday at noon…"></textarea><button class="btn sm" type="submit">Send to everyone</button></form><p class="note">It lands in every member’s inbox on the app.</p></details>
-    <div class="adthreads">${I.threads.map(t => `<button type="button" class="${t.unread ? 'unread' : ''}" data-act="adthread" data-name="${esc(t.name)}"><b>${esc(t.name)}${t.unread ? ` <em>${t.unread}</em>` : ''}</b><span>${t.from === 'desk' ? 'You: ' : ''}${esc(t.preview.slice(0, 90))}</span><small>${ago(t.last)}</small></button>`).join('') || '<div class="paper blank"><b>Inbox zero</b><p>When members write the desk from the app, it lands here.</p></div>'}</div>`; }
+    <div class="adthreads">${I.threads.map(t => `<button type="button" class="${t.unread ? 'unread' : ''}${t.vip ? ' yr' : ''}" data-act="adthread" data-name="${esc(t.name)}"><b>${esc(t.name)}${t.unread ? ` <em>${t.unread}</em>` : ''}</b><span>${t.from === 'desk' ? 'You: ' : ''}${esc(t.preview.slice(0, 90))}</span><small>${ago(t.last)}</small></button>`).join('') || '<div class="paper blank"><b>Inbox zero</b><p>When members write the desk from the app, it lands here.</p></div>'}</div>`; }
 function adChat() { const C = AD.chat; if (!C) { adApi('chat').then(j => { AD.chat = j; viewAdmin(); }).catch(e => toast(e.message)); return '<div class="shimmer"></div>'; }
   return `<div class="row"><button type="button" class="btn sm" data-act="adinvite">New invite code</button><button type="button" class="btn ghost sm" data-act="adchatr">Refresh</button></div>
     ${C.invites && C.invites.length ? `<h3 class="adh">Invite codes</h3><div class="adlist">${C.invites.map(i => `<p><b>${esc(i.code)}</b><span>${i.used}/${i.uses} used <button type="button" class="link" data-act="aduninv" data-code="${esc(i.code)}">remove</button></span></p>`).join('')}</div>` : ''}
@@ -2588,7 +2591,8 @@ function pubRecHtml(P) { const M = AC.me || {};
     ${M.pub || M.cap ? `<div class="row"><button type="button" class="btn sm" data-act="proflink" data-name="${esc(P.name)}">Copy my link</button><button type="button" class="btn ghost sm" data-act="prof" data-name="${esc(P.name)}">See it</button></div>` : ''}</div>`; }
 let GCM = null, GC_ON = '', WIRE = null, WIRE_P = null;
 /* v78 · the Live feed (its own file, loaded right after the first paint): the score ticker and social box on Today, and the Live page */
-function wireLoad() { if (WIRE) return Promise.resolve(WIRE); return WIRE_P || (WIRE_P = import('./wire.js?v=1').then(m => { WIRE = m.init({ S, chatUrl: CFG.chat, foot: footHtml }); if (S.tab === 'today') { const t = $('#wtick'), b = $('#wbox'); if (t) t.innerHTML = WIRE.ticker(); if (b) b.innerHTML = WIRE.box(); } return WIRE; }).catch(() => { WIRE_P = null; return null; })); }
+const wirePut = () => { if (S.tab !== 'today' || !WIRE) return; const t = $('#wtick'), b = $('#wbox'); if (t) t.innerHTML = WIRE.ticker(); if (b) b.innerHTML = WIRE.box(); };
+function wireLoad() { if (WIRE) return Promise.resolve(WIRE); return WIRE_P || (WIRE_P = import('./wire.js?v=2').then(m => { WIRE = m.init({ S, chatUrl: CFG.chat, foot: footHtml, put: () => whenFree(wirePut) }); whenFree(wirePut); return WIRE; }).catch(() => { WIRE_P = null; return null; })); }
 async function viewLive() { const el = $('#v-live'), W = await wireLoad(); if (S.tab !== 'live') return; if (!W) { el.innerHTML = '<div class="paper blank"><b>The live feed didn’t load</b><p>Check your connection, then <button type="button" class="link" data-go="today">go back</button>.</p></div>'; return; } W.mount(el); }
 /* the game's own entry on the Slate: its ESPN id rides on the live scores */
 const gcGame = g => { const k = Object.keys(S.live || {}).find(x => x.startsWith(g.sp + '|') && String((S.live[x] || {}).id) === String(g.id)); return k ? k.slice(g.sp.length + 1) : ''; };
@@ -2597,13 +2601,21 @@ function gcPicks(g) { const B = boardOf(), gm = gcGame(g), b = B && gm ? (B.game
 function gcBack() { if (S.gcFrom) history.back(); else go('slate', true); }
 async function viewGc() {
   const el = $('#v-gc'), g = S.gc; if (!g) return; const key = g.sp + ':' + g.id; if (GC_ON === key && el.querySelector('.gc-top')) return;
-  if (!GCM) { el.innerHTML = '<div class="shimmer"></div>'; try { GCM = await import('./gamecast.js?v=1'); } catch (e) { el.innerHTML = '<div class="paper blank"><b>Gamecast didn’t load</b><p>Check your connection, then <button type="button" class="link" data-go="slate">go back to the Slate</button>.</p></div>'; return; } }
-  if (S.tab !== 'gc' || S.gc !== g) return; GC_ON = key; GCM.mount(el, { sp: g.sp, id: g.id, back: gcBack, picksHtml: () => gcPicks(g) }); }
+  if (!GCM) { el.innerHTML = '<div class="shimmer"></div>'; try { GCM = await import('./gamecast.js?v=3'); } catch (e) { el.innerHTML = '<div class="paper blank"><b>Gamecast didn’t load</b><p>Check your connection, then <button type="button" class="link" data-go="slate">go back to the Slate</button>.</p></div>'; return; } }
+  if (S.tab !== 'gc' || S.gc !== g) return; GC_ON = key; GCM.mount(el, { sp: g.sp, id: g.id, back: gcBack, picksHtml: () => gcPicks(g), picks: () => gcPk(g), others: () => gcOthers(g), swap: id => { S.gc = { sp: g.sp, id: String(id) }; history.replaceState(null, '', `#gc=${g.sp}:${id}`); viewGc(); } }); }
+/* v115 · the football field view: the desk's picks on the game (graded live on the field), and the league's other games today to hop to */
+const gcPk = g => { const B = boardOf(), gm = gcGame(g), b = B && gm ? (B.games || []).find(x => x.sp === g.sp && x.game === gm) : null; return b ? (b.picks || []).map(p => ({ pick: p.pick, by: (p.by || []).map(n => ((B.cast || {})[n] || {}).name || n) })) : []; };
+const gcOthers = g => { const me = Object.values(S.live).find(r => String(r.id) === String(g.id)); return Object.entries(S.live).filter(([k, r]) => k.startsWith(g.sp + '|') && r.id && (!me || r.ymd === me.ymd)).map(([k, r]) => ({ ...r, id: String(r.id), g: k.slice(g.sp.length + 1) })); };
 /* v95 · Back a Character (bank.js, lazy): every character's D$1,000 book, and a member's backing */
 let BKM = null; const bankLoad = () => BKM || (BKM = import('./bank.js?v=2').catch(e => { BKM = null; throw e; }));
-let VPM = null; const vipLoad = () => VPM || (VPM = import('./vip.js?v=1').catch(e => { VPM = null; throw e; }));   /* v103 · Whop checkout, owner numbers */
+let VPM = null; const vipLoad = () => VPM || (VPM = import('./vip.js?v=3').catch(e => { VPM = null; throw e; }));   /* v103 · Whop checkout, owner numbers */
+/* v116 · the Cast tab's parlays and showcases read their games live with the same reader as every other page (Dec 6, Chris: live scores + Gamecast) */
+const sigX = c => import('./sig.js?v=4').then(m => m.paint({ el: $('#sigx'), c, F: S.feed || {}, esc, odds, clock, LEAGUE, withGame, legState, liveLine })).catch(() => { });
+function viewLounge() { import('./lounge.js?v=1').then(m => m.view($('#v-lounge'), { ...CAPI(), chat: CFG.chat, me: () => AC.me, yr: (S.feed || {}).beta === false && planUrl('year') })); }
 async function viewBank() { const el = $('#v-bank'); if (!el.childElementCount) el.innerHTML = '<div class="shimmer"></div>'; try { const m = await bankLoad(); if (S.tab === 'bank') m.view(el, S.feed, CAPI()); } catch (e) { el.innerHTML = '<p class="note">Back a Character didn’t load. Check your connection.</p>'; } }
-const VIEWS = { bank: viewBank, today: viewToday, slate: viewSlate, props: viewProps, me: viewMe, tix: viewTix, gc: viewGc, live: viewLive, longshots: viewLongshots, challenges: viewChallenges, leagues: viewLeagues, admin: viewAdmin, cast: viewCast, chat: viewChat, receipts: viewReceipts, join: viewJoin, u: viewProfile };
+const VIEWS = { bank: viewBank, today: viewToday, slate: viewSlate, props: viewProps, me: viewMe, tix: viewTix, gc: viewGc, live: viewLive, longshots: viewLongshots, challenges: viewChallenges, leagues: viewLeagues, admin: viewAdmin, cast: viewCast, chat: viewChat, lounge: viewLounge, sweat: viewSweat, receipts: viewReceipts, join: viewJoin, u: viewProfile };
+let SWM = null; const swLoad = () => import('./sweat.js?v=1').then(m => (SWM = m));   /* v114 · the Sweat Board (sweat.js) */
+function viewSweat() { swLoad().then(m => m.mount($('#v-sweat'), { S, AC, CFG, liveOf, liveQ, propNow, boxes, scores, legAuto, tkLegDay, tixItems, ddLeg, effTicket, tkSave, acctPass, joinUrl, whenFree, ab, loadSlate, deskDay, whenLabel }), () => toast('The Sweat Board needs a connection')); }
 function render() { VIEWS[S.tab](); }
 /* v91 · Chris, Nov 27 (iPhone): the bar went pale and the gold buttons lost their fill during a page turn, and a tab's room came in
    late behind its sound. The page turn (a view transition) is gone: a tap shows the room at once, and the room fades in over 0.16 s. */
@@ -2621,7 +2633,7 @@ function goNow(tab, push) {
   /* v78 · #gc=<sport>:<ESPN game id> opens the Gamecast; Back (the button, the phone's back gesture) returns to where it was opened */
   if (typeof tab === 'string' && tab.startsWith('gc=')) { const [sp, id] = tab.slice(3).split(':'); if (sp && /^\d+$/.test(id || '')) S.gc = { sp, id }; tab = 'gc'; }
   if (!TABS.includes(tab) || (tab === 'u' && !S.profile) || (tab === 'gc' && !S.gc)) tab = 'today';
-  if (tab === 'gc' && S.tab !== 'gc') S.gcFrom = push ? S.tab : ''; if (S.tab === 'gc' && tab !== 'gc' && GCM) { GCM.unmount(); GC_ON = ''; } if (S.tab === 'live' && tab !== 'live' && WIRE) WIRE.unmount();
+  if (tab === 'gc' && S.tab !== 'gc') S.gcFrom = push ? S.tab : ''; if (S.tab === 'gc' && tab !== 'gc' && GCM) { GCM.unmount(); GC_ON = ''; } if (S.tab === 'live' && tab !== 'live' && WIRE) WIRE.unmount(); if (S.tab === 'sweat' && tab !== 'sweat' && SWM) SWM.stop();
   S.tab = tab;
   for (const t of TABS) $('#v-' + t).hidden = t !== tab;
   for (const b of $$('[data-go]')) { if (b.closest('.tabs,.nav-top') || b.id === 'tixBtn') { if (b.dataset.go === tab || (b.dataset.also || '').split(' ').includes(tab)) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); } }
@@ -2635,10 +2647,10 @@ function goNow(tab, push) {
   if (tab === 'slate') { if (!S.slate) loadSlate(); else slateLive(); }
   if (tab === 'props') { if (!S.slate) loadSlate().then(() => { if (S.tab === 'props') whenFree(render); }, () => { }); if (Date.now() - (S.liveAt || 0) > 20e3) liveTick(); }   /* v81 · the cards find their games and follow them */
   if (tab === 'u') profLoad(S.profile);
-  document.title = { today: 'TheDesk — today’s Best 3, locked before the games', slate: 'The sheet — TheDesk', props: 'Props — TheDesk', me: 'Your account — TheDesk', tix: 'My tickets — TheDesk', gc: 'Gamecast — TheDesk', live: 'Live — TheDesk', longshots: 'Founder LongShot Parlays — TheDesk', challenges: 'Challenges — TheDesk', leagues: 'Leagues — TheDesk', admin: 'Admin — TheDesk', cast: 'The characters — TheDesk', bank: 'Back a Character — TheDesk', chat: 'Chat — TheDesk', receipts: 'Every result — TheDesk', join: 'Join — TheDesk', u: `${S.profile || 'A member'}: the record — TheDesk` }[tab];
+  document.title = { today: 'TheDesk — today’s Best 3, locked before the games', slate: 'The sheet — TheDesk', props: 'Props — TheDesk', me: 'Your account — TheDesk', tix: 'My tickets — TheDesk', sweat: 'Sweat Board — TheDesk', gc: 'Gamecast — TheDesk', live: 'Live — TheDesk', longshots: 'Founder LongShot Parlays — TheDesk', challenges: 'Challenges — TheDesk', leagues: 'Leagues — TheDesk', admin: 'Admin — TheDesk', cast: 'The characters — TheDesk', bank: 'Back a Character — TheDesk', chat: 'Chat — TheDesk', receipts: 'Every result — TheDesk', join: 'Join — TheDesk', u: `${S.profile || 'A member'}: the record — TheDesk` }[tab];
 }
 document.addEventListener('click', async e => {
-  const g = e.target.closest('[data-go]'); if (g) { e.preventDefault(); go(g.dataset.go, true); return; }
+  const g = e.target.closest('[data-go]'); if (g) { e.preventDefault(); if (g.closest('#howRoot')) howClose(true); go(g.dataset.go, true); return; }
   const a = e.target.closest('[data-act]'); if (!a) return;
   const act = a.dataset.act; qpAnchor(a);
   if (S.fs && a.closest('.fsheet')) FS_FOCUS = fsKey(a);
@@ -2661,6 +2673,7 @@ document.addEventListener('click', async e => {
   if (act === 'jumpgame') { S.slateDay = 0; S.slateSp = 'all'; S.openGame = a.dataset.v; go('slate', true); setTimeout(() => { const n = document.querySelector(`#v-slate [data-act="game"][data-k="${CSS.escape(a.dataset.v)}"]`); if (n) n.scrollIntoView({ block: 'center' }); }, 420); return; }
   if (act === 'qpjump') { roomsClose(); const q = document.createElement('button'); q.type = 'button'; q.hidden = true; q.dataset.act = 'qpopen'; q.dataset.ctx = 'wal'; document.body.appendChild(q); q.click(); q.remove(); return; }
   if (act === 'cc' || act === 'ccwidget') { roomsClose(); fxLoad().then(m => m.openCC && m.openCC(act === 'ccwidget' ? 'widget' : ''), () => toast('Settings need a connection: try again in a moment')); return; }
+  if (doorAct(act, a, e)) return;
   if (act === 'guide-close') { if (e.target === a) closeGuide(); return; }
   if (act === 'guide') openGuide(false);
   else if (act === 'guide-done') closeGuide();
@@ -2782,7 +2795,7 @@ document.addEventListener('click', async e => {
   else if (act === 'aduser') adOpenUser(a.dataset.name);
   else if (act === 'adclose') { AD.sel = ''; AD.user = null; document.body.classList.remove('sheet-on'); viewAdmin(); }
   else if (act === 'advip') { try { const j = await adApi('vip', { name: AD.sel, days: +a.dataset.v }); toast(+a.dataset.v ? 'A member for 31 days' : j.whop ? 'Hand grant ended. Their Whop plan still runs' : 'Membership ended'); AD.user = await adApi('user', { name: AD.sel }); adLoad(true); } catch (e) { toast(e.message); } }
-  else if (act === 'adwhopfree') { if (!confirm('Free this Whop membership from the account? Its owner can then claim it on their own account.')) return; try { await adApi('whopfree', { name: AD.sel }); toast('Freed'); AD.user = await adApi('user', { name: AD.sel }); adLoad(true); } catch (e) { toast(e.message); } }
+  else if (act === 'adwhopfree') { if (!confirm('Free this Whop membership from the account? Its owner can then claim it on their own account.')) return; try { await adApi('whopfree', { name: AD.sel, ...(a.dataset.id ? { id: a.dataset.id } : {}) }); toast('Freed'); AD.user = await adApi('user', { name: AD.sel }); adLoad(true); } catch (e) { toast(e.message); } }
   else if (act === 'adsus') { if (a.dataset.v === '1' && !confirmQuit(a)) return; try { await adApi(a.dataset.v === '1' ? 'suspend' : 'unsuspend', { name: AD.sel }); toast(a.dataset.v === '1' ? 'Suspended, signed out and banned from the chat' : 'Unsuspended'); AD.user = await adApi('user', { name: AD.sel }); adLoad(true); } catch (e) { toast(e.message); } }
   else if (act === 'adcap') { try { const j = await adApi('cap', { name: AD.sel, on: a.dataset.v === '1' }); toast(j.cap ? 'Verified: their record is public with the ✔' : 'Verified badge removed'); AD.user = await adApi('user', { name: AD.sel }); adLoad(true); } catch (e) { toast(e.message); } }
   else if (act === 'prof') go('u=' + encodeURIComponent(a.dataset.name || ''), true);
@@ -2805,8 +2818,6 @@ document.addEventListener('click', async e => {
   else if (act === 'calmo') { S.calM = ymAdd(S.calM || ymOf(deskDay()), +a.dataset.v || 0); S.calD = ''; calPaint(true, `.calnv[data-v="${a.dataset.v}"]`); }
   else if (act === 'calday') { S.calD = a.dataset.d; calPaint('day', `.cd[data-d="${a.dataset.d}"]`); }
   else if (act === 'studio') studioOpen();
-  else if (act === 'introok') { store.set('intro', 1); viewToday(); const t = $('#v-today .title'); if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
-  else if (act === 'introopen') { store.set('intro', 0); viewToday(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   else if (act === 'pwshow') { const i = a.parentElement.querySelector('input'); const on = i.type === 'password'; i.type = on ? 'text' : 'password'; a.textContent = on ? 'Hide' : 'Show'; }
   else if (act === 'ddmode') { S.ddMode = a.dataset.v; store.set('ddmode', S.ddMode); render(); }
   else if (act === 'ddclear') { S.dd = []; store.set('ddslip', S.dd); render(); }
@@ -2820,9 +2831,9 @@ document.addEventListener('click', async e => {
       if (AC.me) { AC.me.wallet = j.wallet; AC.me.bets = [j.bet, ...(AC.me.bets || [])]; if (j.run) AC.me.runs = (AC.me.runs || []).map(r => (r.rid === j.run.rid ? j.run : r)); if (j.entry) AC.me.leagues = (AC.me.leagues || []).map(g => (g.lid === j.entry.lid ? { ...g, bal: j.entry.bal, open: j.entry.open } : g)); } CX.at = 0; LGX.at = 0; LGX.one = {}; S.dd = []; store.set('ddslip', S.dd); store.set('ddstake', st); render(); toast(`Placed${j.bet.mode === 'sgp' ? ' (SGP)' : ''} from ${src}: ${dd$(j.bet.stake)} to win ${dd$(j.bet.toWin)}${run ? ' · follow it on the run card' : ''}`); LB = null; liveTick(); } catch (e) { toast(e.message); } }
   else if (act === 'acmode') { AC.mode = a.dataset.v; viewMe(); }
   else if (act === 'tixtab') { S.tixTab = a.dataset.v === 'graded' ? 'graded' : 'active'; store.set('tixtab', S.tixTab); viewTix(); }
-  else if (act === 'aclogout') { const P = acctPass(); store.set('acct', null); AC.me = null; acctBadge(); viewMe(); if (P) acctApi('/acct/logout', { token: P.token }).catch(() => { }); }
+  else if (act === 'aclogout') { const P = acctPass(); store.set('acct', null); AC.me = null; cardLoad(); acctBadge(); viewMe(); if (P) acctApi('/acct/logout', { token: P.token }).catch(() => { }); }
   else if (act === 'tkmark') { const t = ((AC.me && AC.me.tickets) || []).find(x => x.id === a.dataset.id); if (t) { const l = t.legs[+a.dataset.i]; l.res = l.res === a.dataset.v ? null : a.dataset.v; render(); tkSave(t); } }
-  else if (act === 'tkdel') { const P = acctPass(); if (P && AC.me) { AC.me.tickets = AC.me.tickets.filter(x => x.id !== a.dataset.id); render(); acctApi('/acct/del', { token: P.token, id: a.dataset.id }).catch(e => toast(e.message)); } }
+  else if (act === 'tkdel') { const P = acctPass(); if (P && AC.me) { const ids = String(a.dataset.ids || a.dataset.id).split(',').filter(Boolean); AC.me.tickets = AC.me.tickets.filter(x => !ids.includes(x.id)); render(); ids.forEach(id => acctApi('/acct/del', { token: P.token, id }).catch(e => toast(e.message))); } }
   else if (act === 'trackpick') { const d = a.dataset; tkSave({ id: tid(), ts: Date.now(), title: '', legs: [{ src: 'pick', sp: d.sp, game: d.game, pick: d.pick, price: d.price ? +d.price : null, start: d.start || '' }] }, 'Tracking it — see Your tickets'); }
   else if (act === 'pslipcopy') { copyText(slipText(), 'Slip copied — paste it into your book'); }
   else if (act === 'bf') { const k = a.dataset.k, v = a.dataset.v;
@@ -2850,7 +2861,7 @@ document.addEventListener('click', async e => {
   else if (act === 'chat-ban') chatMod({ act: 'ban', name: a.dataset.name }, () => toast(`${a.dataset.name} is banned`));
   else if (act === 'chat-invite') chatMod({ act: 'invite', uses: 25 }, j => { CH.invite = j.code; const n = $('#chatInv'); if (n) n.innerHTML = `New code: <code>${esc(j.code)}</code> (25 uses)`; });
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.guide) closeGuide(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#howRoot')) { howClose(); return; } if (e.key === 'Escape' && S.guide) closeGuide(); });
 /* v67 · the stake keeps every keystroke: a repaint (a leg added, the score refresh after you leave the box) shows what you typed */
 document.addEventListener('input', e => { if (e.target.id === 'ddStake') { const v = +e.target.value || 0, dec = ddTicketDec(S.dd, S.ddMode), n = $('#ddPays'); if (n) n.textContent = dd$(v * dec); if (v > 0) store.set('ddstake', v); } });
 /* v62 · Quick Pick: the stake moves what it pays and where the run lands */
@@ -2912,7 +2923,7 @@ setInterval(() => { if (!document.hidden && S.tab === 'slate') loadSlate(); }, 6
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadFeed(); liveTick(); if (S.tab === 'slate') { loadSlate(); slateLive(); } } });
 
 /* start: last good copy first (instant, works offline), then the live feed */
-S.feed = noHeavy(store.get('feed')); S.slate = store.get('slate');
+S.pub = store.get('feed'); S.feed = noHeavy(S.pub); S.slate = store.get('slate');
 if (S.slate && !(S.slate.v === 1 && Array.isArray(S.slate.days))) S.slate = null;
 chip();
 /* v3.3 · where a visitor came from: ?src=x on a bio link (or utm_source), kept from the first tagged visit for 30 days and sent with
@@ -2927,7 +2938,8 @@ go((() => { try { const sp = TG && TG.initDataUnsafe && TG.initDataUnsafe.start_
 loadFeed(); liveTick(); /* scores straight away off the saved card: live legs shouldn't wait for a new publish or the minute loop */
 acctBadge(); acctLoad();
 (window.requestIdleCallback || (f => setTimeout(f, 1500)))(() => { loadSlate(); wireLoad(); });
-/* the install guide greets a first visit, comes back once a week later, and after that lives behind "Get the app" */
+/* v107 · card-first: a first visit opens on the Best 3, never under the install sheet. From the second visit (or right after the first
+   tracked pick) a slim pill offers the app; "Not now" twice and it lives behind "Get the app" for good, as the sheet did before. */
 const STUDIO = /[?&]studio=1/.test(location.search); if (STUDIO) { if (isOwner()) studioOpen(); else if (acctPass()) STUDIO_WAIT = true; else stripStudio(); }
-{ const g = store.get('guide'); if (!STUDIO && !isStandalone() && (!g || ((g.n || 1) < 2 && Date.now() - g.at > 7 * 864e5))) openGuide(true); }
+if (!STUDIO && !document.body.classList.contains('embed')) setTimeout(pillShow, 2600);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* the app works without it */ });
